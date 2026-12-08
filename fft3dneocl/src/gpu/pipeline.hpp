@@ -124,6 +124,9 @@ private:
   // plane per frame churns the CRT heap and leaves it fragmented (the
   // StaxRip preview-open DRAM leak); one persistent buffer removes the churn.
   std::vector<unsigned char> h_stage;
+
+  // FFT3D_DEBUG_TIMING=1 per-leg accumulators (diagnostic only, see process())
+  uint64_t tmFrames = 0, tmH2dUs = 0, tmKernUs = 0, tmD2hUs = 0, tmWallUs = 0;
 };
 
 } // namespace gpu

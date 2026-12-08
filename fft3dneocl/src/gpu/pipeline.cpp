@@ -1,7 +1,9 @@
 #include "pipeline.hpp"
 
 #include <algorithm>
+#include <chrono>
 #include <cmath>
+#include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -39,6 +41,16 @@ void log_msg(const char* what) {
   if (!f) return;
   fprintf(f, "[%ld] pid=%u %s\n", (long)time(nullptr), (unsigned)_getpid(), what);
   fflush(f);
+}
+
+// ---- FFT3D_DEBUG_TIMING=1: per-leg frame timing (diagnostic) ----
+// Splits process() wall time into host->device uploads, kernel queue drain
+// (needs one extra clFinish before the read-back, only in this mode) and the
+// read-back leg; "other" = enqueues and host-side work. Prints every 100
+// processed frames of the plane to stderr. See docs/fft3dneocl-diagnostic.md.
+static bool dbg_timing() {
+  static const bool on = getenv("FFT3D_DEBUG_TIMING") != nullptr;
+  return on;
 }
 
 static std::string pipe_key(const gpu::FilterParams& p, int plane, int device_id, int platform_id) {
@@ -522,11 +534,14 @@ bool GpuPipeline::ensure_frame(ptrdiff_t src_pitch, std::string& err) {
   return true;
 }
 
-// transfer strategy switch for field diagnosis: FFT3DNEOCL_XFER=map (default)
-// uses EnqueueMapBuffer; =copy uses EnqueueWriteBuffer/ReadBuffer through the
-// persistent h_stage. The driver stages host memory differently for each.
+// transfer strategy switch: map (default) uses EnqueueMapBuffer; FFT3DNEOCL_XFER=copy
+// forces EnqueueWriteBuffer/ReadBuffer through the persistent h_stage. The
+// copy default predates the driver-state diagnostic: in the degraded WDDM
+// state the pageable-buffer read-back inflates from ~2 ms to ~19 ms per frame
+// (chain 31 fps) while the mapped path is unaffected (~90 fps in the very
+// same degraded session). Same bytes, bit-exact either way.
 static int xfer_mode() {
-  static const int m = (getenv("FFT3DNEOCL_XFER") && strcmp(getenv("FFT3DNEOCL_XFER"), "map") == 0) ? 0 : 1;
+  static const int m = (getenv("FFT3DNEOCL_XFER") && strcmp(getenv("FFT3DNEOCL_XFER"), "copy") == 0) ? 1 : 0;
   return m;
 }
 
@@ -645,6 +660,12 @@ bool GpuPipeline::process(const unsigned char* const* srcs, int nsrc, int firstF
                           ptrdiff_t src_pitch, unsigned char* dst, ptrdiff_t dst_pitch,
                           std::string& err) {
   auto& api = ctx.api;
+  const bool dbg = dbg_timing();
+  using clk = std::chrono::steady_clock;
+  auto usSince = [](clk::time_point a, clk::time_point b) {
+    return (uint64_t)std::chrono::duration_cast<std::chrono::microseconds>(b - a).count(); };
+  const auto t0 = clk::now();
+  uint64_t h2d = 0, kern = 0, d2h = 0;
   size_t frame_bytes = (size_t)g.frameH * src_pitch;
   size_t dst_bytes = (size_t)g.frameH * dst_pitch;
   if (!ensure_frame(src_pitch, err)) return false;
@@ -670,7 +691,9 @@ bool GpuPipeline::process(const unsigned char* const* srcs, int nsrc, int firstF
   // cache(bt+3, outsize), fft3d_engine.h 727-760)
   cl_mem win[5] = {};
   if (nsrc == 1) {
+    auto u0 = clk::now();
     if (!upload_frame(srcs[0], frame_bytes, err)) return false;
+    h2d += usSince(u0, clk::now());
     if (api.EnqueueNDRangeKernel(ctx.queue, kfc, 2, nullptr, gc, nullptr, 0, nullptr, nullptr) != CL_SUCCESS ||
         api.EnqueueNDRangeKernel(ctx.queue, kco, 2, nullptr, gc, nullptr, 0, nullptr, nullptr) != CL_SUCCESS) {
       err = "buffer stage enqueue"; return false;
@@ -690,7 +713,9 @@ bool GpuPipeline::process(const unsigned char* const* srcs, int nsrc, int firstF
           if (slot < 0 || cStamp[c] < best) { slot = c; best = cStamp[c]; }
         }
         if (slot < 0) slot = 0; // unreachable: cEntries = bt+3 > nsrc = bt
+        auto u0 = clk::now();
         if (!upload_frame(srcs[k], frame_bytes, err)) return false;
+        h2d += usSince(u0, clk::now());
         if (api.EnqueueNDRangeKernel(ctx.queue, kfc, 2, nullptr, gc, nullptr, 0, nullptr, nullptr) != CL_SUCCESS ||
             api.EnqueueNDRangeKernel(ctx.queue, kco, 2, nullptr, gc, nullptr, 0, nullptr, nullptr) != CL_SUCCESS) {
           err = "buffer stage enqueue"; return false;
@@ -779,8 +804,16 @@ bool GpuPipeline::process(const unsigned char* const* srcs, int nsrc, int firstF
       api.EnqueueNDRangeKernel(ctx.queue, kcf, 2, nullptr, gf, nullptr, 0, nullptr, nullptr) != CL_SUCCESS) {
     err = "synthesis enqueue"; return false;
   }
+  // timing mode drains the queue here so the kernel leg is not billed to the
+  // read-back below (one extra clFinish, diagnostic path only)
+  if (dbg) {
+    auto k0 = clk::now();
+    if (api.Finish(ctx.queue) != CL_SUCCESS) { err = "timing finish"; return false; }
+    kern = usSince(k0, clk::now());
+  }
   // read back through a staging buffer: d_dst rows contain only the processed
   // columns [0, frameW); copying full pitch would clobber the crop margins
+  auto r0 = clk::now();
   {
     cl_int e;
     size_t row_bytes = (size_t)g.frameW * p.bpp;
@@ -803,7 +836,20 @@ bool GpuPipeline::process(const unsigned char* const* srcs, int nsrc, int firstF
     }
     }
   }
+  if (dbg) d2h = usSince(r0, clk::now());
   if (api.Finish(ctx.queue) != CL_SUCCESS) { err = "finish"; return false; }
+  if (dbg) {
+    tmH2dUs += h2d; tmKernUs += kern; tmD2hUs += d2h; tmWallUs += usSince(t0, clk::now());
+    if (++tmFrames >= 100) { // averages over the last 100 frames of this plane
+      fprintf(stderr,
+        "fft3dneocl timing [%s, 100 frames] ms/frame: wall %.2f = h2d %.2f + kern %.2f + d2h %.2f + other %.2f\n",
+        p.isChroma ? "chroma" : "luma",
+        tmWallUs / 100000.0, tmH2dUs / 100000.0, tmKernUs / 100000.0,
+        tmD2hUs / 100000.0, (tmWallUs - tmH2dUs - tmKernUs - tmD2hUs) / 100000.0);
+      fflush(stderr);
+      tmFrames = 0; tmH2dUs = tmKernUs = tmD2hUs = tmWallUs = 0;
+    }
+  }
   return true;
 }
 

@@ -1,4 +1,20 @@
-# FFT3dNeoCL v1.0 — summary
+# FFT3dNeoCL — summary
+
+## v1.1 — driver-state immune transfers
+
+- **Default transfer mode is now `map` (`EnqueueMapBuffer`)**: on some NVIDIA
+  WDDM setups the driver enters a degraded state where pageable-buffer
+  read-backs inflate from ~2 ms to ~19 ms per frame (30 fps instead of 90);
+  the mapped path is unaffected. Same bytes — 51-fixture matrix unchanged
+  (0 out-of-tolerance), map vs copy output is bit-identical.
+  `FFT3DNEOCL_XFER=copy` restores the old behaviour.
+- New diagnostic: `FFT3D_DEBUG_TIMING=1` prints per-leg ms/frame
+  (h2d / kernels / d2h / other) to stderr every 100 frames.
+- Test tools (`plugin_smoke`, `leak_harness`) no longer hardcode one machine's
+  paths: the plugin dll is resolved next to the exe, the VapourSynth core via
+  `FFT3DNEOCL_VSDLL` or the default loader search.
+
+## v1.0
 
 OpenCL GPU port of the [neo_FFT3D](https://github.com/HomeOfAviSynthPlusEvolution/neo_FFT3D)
 FFT denoiser, delivered as a VapourSynth plugin (`fft3dneocl.dll`, API 4).

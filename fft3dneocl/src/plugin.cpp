@@ -394,7 +394,7 @@ void VS_CC listDevices(const VSMap *, VSMap *out, void *, VSCore *, const VSAPI 
 VS_EXTERNAL_API(void) VapourSynthPluginInit2(VSPlugin *plugin, const VSPLUGINAPI *vspapi) {
   vspapi->configPlugin("com.github.fft3dneocl", "fft3dneocl",
                        "FFT3D denoiser, OpenCL GPU port of neo_FFT3D",
-                       VS_MAKE_VERSION(1, 0), VAPOURSYNTH_API_VERSION, 0, plugin);
+                       VS_MAKE_VERSION(1, 1), VAPOURSYNTH_API_VERSION, 0, plugin);
   vspapi->registerFunction(
       "FFT3D",
       "clip:vnode;"
