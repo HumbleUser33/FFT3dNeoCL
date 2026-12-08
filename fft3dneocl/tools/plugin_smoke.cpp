@@ -89,8 +89,12 @@ int main(int argc, char** argv) {
   }
 
   // ---- load the core ----
-  const char* VSDLL = "C:\\Users\\Bruno\\AppData\\Local\\Programs\\Python\\Python312\\Lib\\site-packages\\vapoursynth\\libvapoursynth.dll";
-  HMODULE vs = LoadLibraryA(VSDLL);
+  // FFT3DNEOCL_VSDLL overrides the core path; otherwise try the pip and
+  // portable names via the default loader search (app dir, PATH).
+  HMODULE vs = nullptr;
+  const char* vsenv = getenv("FFT3DNEOCL_VSDLL");
+  const char* vscand[] = { vsenv, "libvapoursynth.dll", "VapourSynth.dll", nullptr };
+  for (int i = 0; vscand[i] && !vs; i++) vs = LoadLibraryA(vscand[i]);
   if (!vs) { fprintf(stderr, "LoadLibrary VapourSynth failed: %lu\n", GetLastError()); return 1; }
   auto getAPI = (VSGetVapourSynthAPI)GetProcAddress(vs, "getVapourSynthAPI");
   if (!getAPI) { fprintf(stderr, "getVapourSynthAPI not found\n"); return 1; }
@@ -103,7 +107,18 @@ int main(int argc, char** argv) {
   VSPlugin* stdp = vsapi->getPluginByID(VSH_STD_PLUGIN_ID, core);
   {
     VSMap* a = vsapi->createMap();
-    const char* dll = "C:\\Users\\Bruno\\Desktop\\OpenCode\\FFT3DNEOCL\\fft3dneocl\\build\\Release\\fft3dneocl.dll";
+    // our dll sits next to this exe (same build output dir); FFT3DNEOCL_PLUGIN overrides
+    char dll[MAX_PATH];
+    const char* pllenv = getenv("FFT3DNEOCL_PLUGIN");
+    if (pllenv) {
+      snprintf(dll, sizeof(dll), "%s", pllenv);
+    } else {
+      char exe[MAX_PATH];
+      GetModuleFileNameA(nullptr, exe, (DWORD)sizeof(exe));
+      char* sep = strrchr(exe, '\\');
+      if (sep) *sep = 0;
+      snprintf(dll, sizeof(dll), "%s\\fft3dneocl.dll", exe);
+    }
     vsapi->mapSetData(a, "path", dll, -1, dtUtf8, maReplace);
     VSMap* o = vsapi->invoke(stdp, "LoadPlugin", a);
     if (vsapi->mapGetError(o)) { fprintf(stderr, "LoadPlugin: %s\n", vsapi->mapGetError(o)); return 1; }
